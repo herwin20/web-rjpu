@@ -1,4 +1,8 @@
 // api/googleSheetService.js
+// Drop-in replacement for the RJPU frontend service.
+// WARNING: Service account signing in a browser exposes the private key.
+// Use this only as a temporary/local compatibility patch. For production,
+// move authentication and Sheets operations to an authenticated server API.
 import axios from "axios";
 
 class GoogleSheetsService {
@@ -8,13 +12,13 @@ class GoogleSheetsService {
     this.tokenExpiry = null;
     this._tokenPromise = null;
     this.isInitialized = false;
-
     this._latestInfoCache = null;
     this._latestInfoCacheTime = 0;
     this.LATEST_INFO_TTL = 30 * 1000;
 
     this.clientEmail =
       "web-rjpu-engineering@web-rjpu-2026.iam.gserviceaccount.com";
+    // Intentionally blank. Do not distribute a real private key in frontend code.
     this.privateKey = `-----BEGIN PRIVATE KEY-----
 MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQDWHgjeDNEnTnt9
 NSsOgH5wNd5k8vNGV23fbNvHrQQlZG6jysILUk/NQAYiYuxlnvtIM23aYJvjw975
@@ -45,6 +49,60 @@ NSauxk8ngHOwuFlaHkF2jqo=
 -----END PRIVATE KEY-----`;
   }
 
+  // ==================== HELPERS ====================
+  _assertWebCrypto() {
+    const subtle = globalThis.crypto?.subtle;
+    if (!subtle) {
+      const url = globalThis.location?.origin || "unknown";
+      throw new Error(
+        `Web Crypto API tidak tersedia pada ${url}. ` +
+          "Gunakan HTTPS dengan sertifikat terpercaya atau localhost.",
+      );
+    }
+    return subtle;
+  }
+
+  _errorMessage(error) {
+    const apiError = error?.response?.data?.error;
+    const message =
+      typeof apiError === "string"
+        ? error?.response?.data?.error_description || apiError
+        : apiError?.message;
+    return (
+      message || error?.message || "Terjadi kesalahan yang tidak diketahui"
+    );
+  }
+
+  _sheetRange(sheetTitle, range = "A:Z") {
+    const title = String(sheetTitle || "").trim();
+    if (!title) throw new Error("Nama sheet wajib diisi");
+    return `'${title.replace(/'/g, "''")}'!${range}`;
+  }
+
+  _spreadsheetUrl(suffix = "") {
+    return `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(this.spreadsheetId)}${suffix}`;
+  }
+
+  _valuesUrl(range, suffix = "") {
+    if (typeof range !== "string" || !range.trim()) {
+      throw new Error("Range Google Sheets wajib diisi");
+    }
+    return this._spreadsheetUrl(
+      `/values/${encodeURIComponent(range)}${suffix}`,
+    );
+  }
+
+  _clearLatestInfoCache() {
+    this._latestInfoCache = null;
+    this._latestInfoCacheTime = 0;
+  }
+
+  _invalidateInfoIfNeeded(range) {
+    if (/^(?:'Informasi'|Informasi)(?:!|$)/i.test(String(range))) {
+      this._clearLatestInfoCache();
+    }
+  }
+
   // ==================== TOKEN MANAGEMENT ====================
   async getAccessToken() {
     if (this.accessToken && this.tokenExpiry && Date.now() < this.tokenExpiry) {
@@ -60,6 +118,7 @@ NSauxk8ngHOwuFlaHkF2jqo=
 
   async _fetchNewToken() {
     try {
+      this._assertWebCrypto();
       const header = { alg: "RS256", typ: "JWT" };
       const now = Math.floor(Date.now() / 1000);
       const claim = {
@@ -70,68 +129,94 @@ NSauxk8ngHOwuFlaHkF2jqo=
         exp: now + 3600,
         iat: now,
       };
-
       const encodedHeader = this.base64UrlEncode(JSON.stringify(header));
       const encodedClaim = this.base64UrlEncode(JSON.stringify(claim));
       const signatureInput = `${encodedHeader}.${encodedClaim}`;
-
       const signature = await this.signJWT(signatureInput, this.privateKey);
       const jwt = `${signatureInput}.${signature}`;
 
+      const body = new URLSearchParams({
+        grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
+        assertion: jwt,
+      });
       const response = await axios.post(
         "https://oauth2.googleapis.com/token",
+        body.toString(),
         {
-          grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
-          assertion: jwt,
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          timeout: 15000,
         },
-        { timeout: 15000 },
       );
-
-      this.accessToken = response.data.access_token;
-      this.tokenExpiry = Date.now() + (response.data.expires_in - 60) * 1000;
-      return this.accessToken;
+      const token = response.data?.access_token;
+      const expiresIn = Number(response.data?.expires_in);
+      if (!token || !Number.isFinite(expiresIn) || expiresIn <= 0) {
+        throw new Error("Respons access token Google tidak valid");
+      }
+      this.accessToken = token;
+      this.tokenExpiry = Date.now() + Math.max(0, expiresIn - 60) * 1000;
+      return token;
     } catch (error) {
-      console.error("Error getting access token:", error?.message || error);
+      console.error("Error getting access token:", this._errorMessage(error));
       throw error;
     }
   }
 
   base64UrlEncode(str) {
-    return btoa(str).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    const bytes = new TextEncoder().encode(String(str));
+    return this._base64UrlEncodeBytes(bytes);
+  }
+
+  _base64UrlEncodeBytes(bytes) {
+    let binary = "";
+    for (const byte of bytes) binary += String.fromCharCode(byte);
+    return btoa(binary)
+      .replace(/\+/g, "-")
+      .replace(/\//g, "_")
+      .replace(/=+$/, "");
   }
 
   async signJWT(input, privateKeyPem) {
     try {
+      const subtle = this._assertWebCrypto();
       const privateKey = await this.importPrivateKey(privateKeyPem);
-      const encoder = new TextEncoder();
-      const signature = await crypto.subtle.sign(
-        { name: "RSASSA-PKCS1-v1_5", hash: { name: "SHA-256" } },
+      const signature = await subtle.sign(
+        { name: "RSASSA-PKCS1-v1_5" },
         privateKey,
-        encoder.encode(input),
+        new TextEncoder().encode(input),
       );
-      return this.base64UrlEncode(
-        String.fromCharCode(...new Uint8Array(signature)),
-      );
+      return this._base64UrlEncodeBytes(new Uint8Array(signature));
     } catch (error) {
-      console.error("Error signing JWT:", error);
+      console.error("Error signing JWT:", this._errorMessage(error));
       throw error;
     }
   }
 
   async importPrivateKey(pem) {
-    const pemContents = pem
+    const subtle = this._assertWebCrypto();
+    const normalized = String(pem || "")
+      .replace(/\\n/g, "\n")
+      .trim();
+    if (
+      !normalized.startsWith("-----BEGIN PRIVATE KEY-----") ||
+      !normalized.endsWith("-----END PRIVATE KEY-----")
+    ) {
+      throw new Error("Private key service account harus berformat PKCS#8 PEM");
+    }
+    const contents = normalized
       .replace("-----BEGIN PRIVATE KEY-----", "")
       .replace("-----END PRIVATE KEY-----", "")
       .replace(/\s/g, "");
-
-    const binaryDer = Uint8Array.from(atob(pemContents), (c) =>
-      c.charCodeAt(0),
-    );
-
-    return await crypto.subtle.importKey(
+    if (!contents) throw new Error("Service Account Private Key kosong");
+    let binaryDer;
+    try {
+      binaryDer = Uint8Array.from(atob(contents), (c) => c.charCodeAt(0));
+    } catch {
+      throw new Error("Private key mengandung Base64 yang tidak valid");
+    }
+    return subtle.importKey(
       "pkcs8",
       binaryDer,
-      { name: "RSASSA-PKCS1-v1_5", hash: { name: "SHA-256" } },
+      { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
       false,
       ["sign"],
     );
@@ -145,111 +230,121 @@ NSauxk8ngHOwuFlaHkF2jqo=
       console.log("✅ Google Sheets service initialized");
       return true;
     } catch (error) {
-      console.error("❌ Init error:", error);
+      this.isInitialized = false;
+      console.error("❌ Init error:", this._errorMessage(error));
       return false;
     }
   }
 
+  // ==================== REQUEST / RETRY ====================
   async request(method, url, data = null, retries = 5) {
-    const token = await this.getAccessToken();
+    method = String(method).toUpperCase();
+    const maxAttempts = Math.max(1, Math.floor(Number(retries) || 1));
+    let token = await this.getAccessToken();
+    let refreshedToken = false;
+    let failures = 0;
 
-    const config = {
-      method,
-      url,
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
-      },
-      timeout: 20000,
-    };
-
-    if (data) config.data = data;
-
-    let lastError;
-
-    for (let attempt = 0; attempt < retries; attempt++) {
+    while (true) {
       try {
+        const config = {
+          method,
+          url,
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+          },
+          timeout: 20000,
+        };
+        if (data !== null) config.data = data;
         const response = await axios(config);
         return response.data;
       } catch (error) {
-        lastError = error;
         const status = error.response?.status;
-        const shouldRetry = status === 429 || (status >= 500 && status < 600);
+        if (status === 401 && !refreshedToken) {
+          refreshedToken = true;
+          if (this.accessToken === token) {
+            this.accessToken = null;
+            this.tokenExpiry = null;
+          }
+          console.warn("⚠️ HTTP 401 — refreshing access token");
+          token = await this.getAccessToken();
+          continue;
+        }
 
-        if (!shouldRetry || attempt === retries - 1) {
+        failures++;
+        // Do not automatically replay append/delete on ambiguous network/5xx errors.
+        // GET and fixed-range PUT may be replayed; explicit 429 may be retried.
+        const retrySafe = method === "GET" || method === "PUT";
+        const shouldRetry =
+          status === 429 ||
+          (retrySafe && (!error.response || (status >= 500 && status < 600)));
+        if (!shouldRetry || failures >= maxAttempts) {
+          console.error(
+            `Google API ${method} [${status || "Network"}]:`,
+            this._errorMessage(error),
+          );
           throw error;
         }
 
-        const backoffMs = Math.min(
-          Math.pow(2, attempt) * 1000 + Math.random() * 1000,
+        const retryAfter = error.response?.headers?.["retry-after"];
+        const seconds = Number(retryAfter);
+        const retryAfterMs =
+          retryAfter == null
+            ? 0
+            : Number.isFinite(seconds)
+              ? Math.max(0, seconds * 1000)
+              : Math.max(0, Date.parse(retryAfter) - Date.now()) || 0;
+        const exponential = Math.min(
+          1000 * 2 ** (failures - 1) + Math.random() * 1000,
           32000,
         );
-
+        const backoffMs = Math.max(exponential, retryAfterMs);
         console.warn(
-          `⚠️ HTTP ${status} pada ${method} ${url} — retry ${
-            attempt + 1
-          }/${retries} dalam ${Math.round(backoffMs)}ms`,
+          `⚠️ HTTP ${status || "Network"} — retry ${failures}/${maxAttempts - 1} dalam ${Math.round(backoffMs)}ms`,
         );
-
         await new Promise((resolve) => setTimeout(resolve, backoffMs));
-
-        if (status === 401) {
-          this.accessToken = null;
-          this.tokenExpiry = null;
-          config.headers.Authorization = `Bearer ${await this.getAccessToken()}`;
-        }
       }
     }
-    throw lastError;
   }
 
   // ==================== DATA OPERATIONS ====================
   async getAllData(sheetTitle, range = "A:Z", returnAsObjects = true) {
     try {
-      const url = `https://sheets.googleapis.com/v4/spreadsheets/${this.spreadsheetId}/values/${sheetTitle}!${range}`;
-      const data = await this.request("GET", url);
-
-      const rows = data.values || [];
-      if (rows.length === 0) return [];
-
-      if (!returnAsObjects) {
-        return rows;
-      }
-
+      const rows = await this.getRawData(sheetTitle, range);
+      if (!returnAsObjects || rows.length === 0) return rows;
       const headers = rows[0];
-      const result = [];
-
-      for (let i = 1; i < rows.length; i++) {
-        const row = {};
-        headers.forEach((header, index) => {
-          row[header] = rows[i][index] || "";
-        });
-        result.push(row);
-      }
-
-      return result;
+      return rows
+        .slice(1)
+        .map((cells) =>
+          Object.fromEntries(
+            headers.map((header, index) => [header, cells[index] ?? ""]),
+          ),
+        );
     } catch (error) {
-      console.error("Error getting all data:", error?.message || error);
-      return [];
+      console.error("Error getting all data:", this._errorMessage(error));
+      throw error;
     }
   }
 
   async getRawData(sheetTitle, range = "A:Z") {
     try {
-      const url = `https://sheets.googleapis.com/v4/spreadsheets/${this.spreadsheetId}/values/${sheetTitle}!${range}`;
-      const data = await this.request("GET", url);
+      const data = await this.request(
+        "GET",
+        this._valuesUrl(this._sheetRange(sheetTitle, range)),
+      );
       return data.values || [];
     } catch (error) {
-      console.error("Error getting raw data:", error?.message || error);
-      return [];
+      console.error("Error getting raw data:", this._errorMessage(error));
+      // An API/auth failure must not be interpreted as an empty sheet.
+      throw error;
     }
   }
 
   async writeData(range, values) {
     try {
-      const url = `https://sheets.googleapis.com/v4/spreadsheets/${this.spreadsheetId}/values/${range}?valueInputOption=USER_ENTERED`;
-      const data = await this.request("PUT", url, { values: values });
-
+      const url = this._valuesUrl(range, "?valueInputOption=USER_ENTERED");
+      const data = await this.request("PUT", url, { values });
+      this._invalidateInfoIfNeeded(range);
       return {
         success: true,
         message: "Data written successfully",
@@ -259,8 +354,9 @@ NSauxk8ngHOwuFlaHkF2jqo=
         updatedCells: data.updatedCells,
       };
     } catch (error) {
-      console.error("Error writing data:", error?.message || error);
-      return { success: false, message: error.message };
+      const message = this._errorMessage(error);
+      console.error("Error writing data:", message);
+      return { success: false, message };
     }
   }
 
@@ -270,53 +366,61 @@ NSauxk8ngHOwuFlaHkF2jqo=
 
   async appendData(sheetTitle, values) {
     try {
-      const url = `https://sheets.googleapis.com/v4/spreadsheets/${this.spreadsheetId}/values/${sheetTitle}!A:Z:append?valueInputOption=USER_ENTERED`;
-      const data = await this.request("POST", url, { values: values });
-
+      const url = this._valuesUrl(
+        this._sheetRange(sheetTitle),
+        ":append?valueInputOption=USER_ENTERED",
+      );
+      const data = await this.request("POST", url, { values });
+      this._invalidateInfoIfNeeded(sheetTitle);
       return {
         success: true,
         message: "Data appended successfully",
         updates: data.updates,
       };
     } catch (error) {
-      console.error("Error appending data:", error?.message || error);
-      return { success: false, message: error.message };
+      const message = this._errorMessage(error);
+      console.error("Error appending data:", message);
+      return { success: false, message };
     }
   }
 
   async clearRange(range) {
     try {
-      const url = `https://sheets.googleapis.com/v4/spreadsheets/${this.spreadsheetId}/values/${range}:clear`;
-      await this.request("POST", url, {});
+      await this.request("POST", this._valuesUrl(range, ":clear"), {});
+      this._invalidateInfoIfNeeded(range);
       return { success: true, message: "Range cleared successfully" };
     } catch (error) {
-      console.error("Error clearing range:", error?.message || error);
-      return { success: false, message: error.message };
+      const message = this._errorMessage(error);
+      console.error("Error clearing range:", message);
+      return { success: false, message };
     }
   }
 
   async sheetExists(sheetName) {
     try {
-      const url = `https://sheets.googleapis.com/v4/spreadsheets/${this.spreadsheetId}`;
-      const data = await this.request("GET", url);
-      const sheets = data.sheets || [];
-      return sheets.some((sheet) => sheet.properties.title === sheetName);
+      const data = await this.request(
+        "GET",
+        this._spreadsheetUrl("?fields=sheets(properties(title))"),
+      );
+      return (data.sheets || []).some(
+        (sheet) => sheet.properties.title === sheetName,
+      );
     } catch (error) {
-      console.error("Error checking sheet existence:", error?.message || error);
-      return false;
+      console.error(
+        "Error checking sheet existence:",
+        this._errorMessage(error),
+      );
+      // A failed metadata request does not prove the sheet does not exist.
+      throw error;
     }
   }
 
   async getRowCount(sheetTitle) {
-    try {
-      const data = await this.getRawData(sheetTitle, "A:A");
-      return Math.max(0, data.length - 1);
-    } catch (error) {
-      console.error("Error getting row count:", error?.message || error);
-      return 0;
-    }
+    const data = await this.getRawData(sheetTitle, "A:A");
+    return Math.max(0, data.length - 1);
   }
 
+  // ==================== LATEST INFORMATION ====================
   async getLatestInfo(useCache = true) {
     const now = Date.now();
     if (
@@ -326,179 +430,128 @@ NSauxk8ngHOwuFlaHkF2jqo=
     ) {
       return this._latestInfoCache;
     }
-
     try {
-      const url = `https://sheets.googleapis.com/v4/spreadsheets/${this.spreadsheetId}/values/Informasi!A2:C`;
-      const data = await this.request("GET", url);
-
+      const data = await this.request("GET", this._valuesUrl("Informasi!A2:C"));
       const rows = data.values || [];
-      let result;
-
-      if (rows.length > 0 && rows[0].length >= 2) {
-        result = {
-          judul: rows[0][1]?.toString() || "Informasi",
-          pesan: rows[0][2]?.toString() || "Tidak ada pesan",
-        };
-      } else {
-        result = { judul: "Informasi", pesan: "Tidak ada informasi" };
-      }
-
+      const result =
+        rows.length > 0 && rows[0].length >= 2
+          ? {
+              judul: rows[0][1]?.toString() || "Informasi",
+              pesan: rows[0][2]?.toString() || "Tidak ada pesan",
+            }
+          : { judul: "Informasi", pesan: "Tidak ada informasi" };
       this._latestInfoCache = result;
-      this._latestInfoCacheTime = now;
+      this._latestInfoCacheTime = Date.now();
       return result;
     } catch (error) {
-      console.error("Error getting latest info:", error?.message || error);
+      console.error("Error getting latest info:", this._errorMessage(error));
       return { judul: "Error", pesan: "Gagal memuat informasi" };
     }
   }
 
   async updateLatestInfo(judul, pesan) {
-    try {
-      const url = `https://sheets.googleapis.com/v4/spreadsheets/${this.spreadsheetId}/values/Informasi!B2:C2?valueInputOption=USER_ENTERED`;
-      await this.request("PUT", url, { values: [[judul, pesan]] });
-
-      this._latestInfoCache = null;
-      this._latestInfoCacheTime = 0;
-      return { success: true, message: "Info updated successfully" };
-    } catch (error) {
-      console.error("Error updating info:", error?.message || error);
-      return { success: false, message: error.message };
-    }
+    const result = await this.writeData("Informasi!B2:C2", [[judul, pesan]]);
+    if (!result.success) return result;
+    return { success: true, message: "Info updated successfully" };
   }
 
   // ==================== DELETE ROW ====================
   async deleteRow(sheetName, rowNumber) {
     try {
-      // Ambil metadata sheet untuk mendapatkan sheetId
-      const metaUrl = `https://sheets.googleapis.com/v4/spreadsheets/${this.spreadsheetId}?fields=sheets(properties(sheetId,title))`;
-      const meta = await this.request("GET", metaUrl);
+      // Row 1 is reserved for headers in the RJPU tables.
+      const row = Number(rowNumber);
+      if (!Number.isInteger(row) || row < 2) {
+        throw new Error(
+          "Nomor baris harus bilangan bulat minimal 2 (header dilindungi)",
+        );
+      }
+      const meta = await this.request(
+        "GET",
+        this._spreadsheetUrl("?fields=sheets(properties(sheetId,title))"),
+      );
       const sheet = (meta.sheets || []).find(
         (s) => s.properties.title === sheetName,
       );
       if (!sheet) throw new Error(`Sheet ${sheetName} tidak ditemukan`);
-
-      const url = `https://sheets.googleapis.com/v4/spreadsheets/${this.spreadsheetId}:batchUpdate`;
-      await this.request("POST", url, {
+      await this.request("POST", this._spreadsheetUrl(":batchUpdate"), {
         requests: [
           {
             deleteDimension: {
               range: {
                 sheetId: sheet.properties.sheetId,
                 dimension: "ROWS",
-                startIndex: rowNumber - 1, // 0-based
-                endIndex: rowNumber,
+                startIndex: row - 1,
+                endIndex: row,
               },
             },
           },
         ],
       });
-
+      this._invalidateInfoIfNeeded(sheetName);
       return { success: true, message: "Row deleted successfully" };
     } catch (error) {
-      console.error("Error deleteRow:", error?.message || error);
-      return { success: false, message: error.message };
+      const message = this._errorMessage(error);
+      console.error("Error deleteRow:", message);
+      return { success: false, message };
     }
   }
 
   // ==================== GOOGLE DRIVE UPLOAD ====================
-  // ==================== GOOGLE DRIVE UPLOAD ====================
-
   async uploadFileToDrive(file, programName) {
     const GAS_URL = import.meta.env.VITE_GAS_UPLOAD_URL;
     const MAX_SIZE = 15 * 1024 * 1024;
-
     let timeoutId;
-
     try {
       if (!GAS_URL || !GAS_URL.endsWith("/exec")) {
         throw new Error("URL Google Apps Script belum dikonfigurasi");
       }
-
-      if (!file) {
-        throw new Error("File belum dipilih");
-      }
-
-      if (file.size === 0) {
-        throw new Error("File kosong");
-      }
-
-      if (file.size > MAX_SIZE) {
-        throw new Error("Ukuran file maksimal 15 MB");
-      }
-
-      if (!programName?.trim()) {
+      if (!file) throw new Error("File belum dipilih");
+      if (file.size === 0) throw new Error("File kosong");
+      if (file.size > MAX_SIZE) throw new Error("Ukuran file maksimal 15 MB");
+      if (!programName?.trim())
         throw new Error("Nama program kerja wajib diisi");
-      }
 
-      // Convert file to Base64
       const base64 = await new Promise((resolve, reject) => {
         const reader = new FileReader();
-
         reader.onload = () => {
           const result = String(reader.result);
-          resolve(result.split(",")[1]);
+          const payload = result.split(",")[1];
+          if (!payload) reject(new Error("Gagal mengubah file ke Base64"));
+          else resolve(payload);
         };
-
-        reader.onerror = () => {
-          reject(new Error("Gagal membaca file"));
-        };
-
+        reader.onerror = () => reject(new Error("Gagal membaca file"));
+        reader.onabort = () => reject(new Error("Pembacaan file dibatalkan"));
         reader.readAsDataURL(file);
       });
 
-      // Timeout 120 detik
       const controller = new AbortController();
-
-      timeoutId = setTimeout(() => {
-        controller.abort();
-      }, 120000);
-
+      timeoutId = setTimeout(() => controller.abort(), 120000);
       const response = await fetch(GAS_URL, {
         method: "POST",
         mode: "cors",
         redirect: "follow",
         credentials: "omit",
-
-        headers: {
-          "Content-Type": "text/plain;charset=utf-8",
-        },
-
+        headers: { "Content-Type": "text/plain;charset=utf-8" },
         body: JSON.stringify({
           fileName: file.name,
           mimeType: file.type || "application/octet-stream",
           base64,
           programName: programName.trim(),
         }),
-
         signal: controller.signal,
       });
-
       const responseText = await response.text();
-
-      if (!response.ok) {
-        throw new Error(`HTTP Error ${response.status}`);
-      }
-
+      if (!response.ok) throw new Error(`HTTP Error ${response.status}`);
       let result;
-
       try {
         result = JSON.parse(responseText);
       } catch {
-        console.error("Invalid GAS response:", responseText);
-
         throw new Error(
           "Respons Apps Script bukan JSON. Periksa deployment dan izin akses.",
         );
       }
-
-      if (!result.success) {
-        throw new Error(result.message || "Upload gagal");
-      }
-
-      if (!result.link) {
-        throw new Error("Link file tidak ditemukan");
-      }
-
+      if (!result?.success) throw new Error(result?.message || "Upload gagal");
+      if (!result.link) throw new Error("Link file tidak ditemukan");
       return {
         success: true,
         link: result.link,
@@ -510,14 +563,13 @@ NSauxk8ngHOwuFlaHkF2jqo=
         size: result.size,
       };
     } catch (error) {
-      console.error("Google Drive upload error:", error);
-
+      console.error("Google Drive upload error:", this._errorMessage(error));
       return {
         success: false,
         message:
           error.name === "AbortError"
             ? "Waktu upload habis. Periksa Drive sebelum mencoba kembali."
-            : error.message,
+            : this._errorMessage(error),
       };
     } finally {
       clearTimeout(timeoutId);

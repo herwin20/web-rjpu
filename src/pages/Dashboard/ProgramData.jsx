@@ -183,6 +183,87 @@ const parseTahun = (v) => {
   return Number.isFinite(n) ? n : null;
 };
 
+// Tahun ekspor harus berupa tahun kalender 4 digit, bukan angka parsial.
+const parseExportYear = (value) => {
+  const raw = String(value ?? "").trim();
+  return /^\d{4}$/.test(raw) && Number(raw) >= 1900 && Number(raw) <= 2200
+    ? Number(raw)
+    : null;
+};
+
+const filterExportPeriod = (rows, mode, start, end) => {
+  if (mode === "all") return [...rows];
+  const from = parseExportYear(start);
+  const to = parseExportYear(end);
+  if (from === null || to === null || from > to) return [];
+  return rows.filter((p) => {
+    const year = parseExportYear(p.tahun);
+    return year !== null && year >= from && year <= to;
+  });
+};
+
+// Matriks bidang: AI dan AO ditampilkan bersamaan; sumber lain tidak dibuang.
+const buildBidangYearMatrix = (rows, mode, start, end, toNumber) => {
+  const validYears = rows
+    .map((p) => parseExportYear(p.tahun))
+    .filter((y) => y !== null);
+  const from =
+    mode === "range"
+      ? parseExportYear(start)
+      : validYears.length
+        ? Math.min(...new Set(validYears))
+        : null;
+  const to =
+    mode === "range"
+      ? parseExportYear(end)
+      : validYears.length
+        ? Math.max(...new Set(validYears))
+        : null;
+  const periods =
+    from !== null && to !== null && from <= to
+      ? Array.from({ length: to - from + 1 }, (_, i) => String(from + i))
+      : [];
+  const unknown = "Tahun belum valid";
+  if (mode === "all" && rows.some((p) => parseExportYear(p.tahun) === null))
+    periods.push(unknown);
+  const getSource = (p) => {
+    const source = normalizeFilter(p.sumberAnggaran);
+    return source === "AI" || source === "AO" ? source : "Lainnya";
+  };
+  const sources = ["AI", "AO"];
+  if (rows.some((p) => getSource(p) === "Lainnya")) sources.push("Lainnya");
+  const emptyPeriod = () =>
+    Object.fromEntries(
+      sources.map((source) => [source, { count: 0, budget: 0 }]),
+    );
+  const emptyMatrix = () => periods.map(emptyPeriod);
+  const groups = new Map();
+  const totals = emptyMatrix();
+  const positions = new Map(periods.map((p, i) => [p, i]));
+  for (const p of rows) {
+    const year = parseExportYear(p.tahun);
+    const i = positions.get(year === null ? unknown : String(year));
+    if (i === undefined) continue;
+    const bidang = String(p.bidang ?? "").trim() || "Belum Ditentukan";
+    if (!groups.has(bidang)) groups.set(bidang, emptyMatrix());
+    const source = getSource(p);
+    const budget = toNumber(p.hargaTotal);
+    const cell = groups.get(bidang)[i][source];
+    cell.count++;
+    cell.budget += budget;
+    totals[i][source].count++;
+    totals[i][source].budget += budget;
+  }
+  return {
+    periods,
+    sources,
+    entries: [...groups.entries()].sort(([a], [b]) =>
+      a.localeCompare(b, "id", { numeric: true }),
+    ),
+    totals,
+  };
+};
+
 // Inflasi majemuk: (tahunProgram - tahunReferensi) kali
 const hitungFaktorInflasi = (tahunReferensi, tahunProgram) => {
   const ref = parseTahun(tahunReferensi);
@@ -262,6 +343,10 @@ const ProgramData = ({ userRole }) => {
   const [loadingBulkDelete, setLoadingBulkDelete] = useState(false);
   const [loadingSave, setLoadingSave] = useState(false);
   const [loadingExport, setLoadingExport] = useState(false);
+  const [showExportModal, setShowExportModal] = useState(false);
+  const [exportMode, setExportMode] = useState("range");
+  const [exportStartYear, setExportStartYear] = useState("");
+  const [exportEndYear, setExportEndYear] = useState("");
   const [loadingUpload, setLoadingUpload] = useState(false); // State Loading Upload
 
   // Master data
@@ -870,16 +955,32 @@ const ProgramData = ({ userRole }) => {
   // ==================== EXPORT EXCEL RJPU ====================
 
   const handleExport = async () => {
+    if (loadingExport) return;
+    if (exportMode === "range" && !validExportRange) {
+      showToast(
+        "Tahun awal harus kurang dari atau sama dengan tahun akhir",
+        "error",
+      );
+      return;
+    }
+    // Snapshot seluruh hasil filter (bukan hanya halaman yang tampil).
+    const filtered = [...exportPreviewRows];
+    if (!filtered.length) {
+      showToast("Tidak ada data pada periode ekspor", "error");
+      return;
+    }
+    const periodLabel =
+      exportMode === "all"
+        ? "Semua tahun (termasuk tahun kosong)"
+        : `${exportStartYear} s/d ${exportEndYear}`;
+    const periodFile =
+      exportMode === "all"
+        ? "Semua_Tahun"
+        : `${exportStartYear}-${exportEndYear}`;
+    setShowExportModal(false);
     setLoadingExport(true);
 
     try {
-      const filtered = getFilteredPrograms();
-
-      if (!filtered || filtered.length === 0) {
-        showToast("Tidak ada data untuk diekspor", "error");
-        return;
-      }
-
       const workbook = new ExcelJS.Workbook();
 
       workbook.creator = "RJPU Engineering";
@@ -1033,7 +1134,7 @@ const ProgramData = ({ userRole }) => {
 
         dateCell.value =
           `UP Muara Tawar | Export: ${exportDate} | ` +
-          `${filtered.length} program`;
+          `${filtered.length} program | Periode: ${periodLabel}`;
 
         dateCell.font = {
           name: "Calibri",
@@ -1804,6 +1905,210 @@ const ProgramData = ({ userRole }) => {
       });
 
       // ==========================================================
+      // SHEET 5 : BIDANG — AI & AO DALAM KOLOM TERPISAH PER TAHUN
+      // ==========================================================
+      const matrix = buildBidangYearMatrix(
+        filtered,
+        exportMode,
+        exportStartYear,
+        exportEndYear,
+        toNumber,
+      );
+      const bidangSheet = workbook.addWorksheet("Bidang", {
+        properties: { tabColor: { argb: COLORS.sky } },
+        views: [
+          {
+            state: "frozen",
+            xSplit: 1,
+            ySplit: 7,
+            topLeftCell: "B8",
+            showGridLines: false,
+          },
+        ],
+      });
+      const stride = matrix.sources.length * 2;
+      const periodTotalStart = 2 + matrix.periods.length * stride;
+      const combinedCountCol = periodTotalStart + stride;
+      const combinedBudgetCol = combinedCountCol + 1;
+      const matrixColumnCount = combinedBudgetCol;
+      const sourceColors = {
+        AI: COLORS.blue,
+        AO: COLORS.green,
+        Lainnya: COLORS.amber,
+      };
+      bidangSheet.columns = [
+        { width: 30 },
+        ...Array.from({ length: (matrixColumnCount - 1) / 2 }, () => [
+          { width: 14 },
+          { width: 25 },
+        ]).flat(),
+      ];
+      setupTitle(
+        bidangSheet,
+        "MATRIKS PROGRAM DAN ANGGARAN PER BIDANG",
+        `Periode: ${periodLabel} | AI dan AO terpisah | Anggaran dalam Rupiah`,
+        matrixColumnCount,
+      );
+      // Tiga tingkat header: Tahun > Sumber Anggaran > Jumlah / Anggaran.
+      [5, 6, 7].forEach((r) => styleHeader(bidangSheet, r, matrixColumnCount));
+      bidangSheet.mergeCells(5, 1, 7, 1);
+      bidangSheet.getCell("A5").value = "BIDANG";
+      [...matrix.periods, "TOTAL PERIODE"].forEach((period, i) => {
+        const first = 2 + i * stride;
+        bidangSheet.mergeCells(5, first, 5, first + stride - 1);
+        const heading = bidangSheet.getCell(5, first);
+        heading.value = /^\d{4}$/.test(period) ? Number(period) : period;
+        heading.fill = fill(
+          i === matrix.periods.length ? COLORS.navy : COLORS.blue,
+        );
+        matrix.sources.forEach((source, j) => {
+          const col = first + 2 * j;
+          bidangSheet.mergeCells(6, col, 6, col + 1);
+          bidangSheet.getCell(6, col).value = source;
+          bidangSheet.getCell(6, col).fill = fill(sourceColors[source]);
+          bidangSheet.getCell(7, col).value = "JUMLAH PROGRAM";
+          bidangSheet.getCell(7, col + 1).value = "ANGGARAN (Rp)";
+          [col, col + 1].forEach((c) => {
+            bidangSheet.getCell(7, c).fill = fill(sourceColors[source]);
+          });
+        });
+      });
+      bidangSheet.mergeCells(5, combinedCountCol, 6, combinedBudgetCol);
+      bidangSheet.getCell(5, combinedCountCol).value = "TOTAL GABUNGAN";
+      bidangSheet.getCell(5, combinedCountCol).fill = fill(COLORS.navy);
+      bidangSheet.getCell(7, combinedCountCol).value = "JUMLAH PROGRAM";
+      bidangSheet.getCell(7, combinedBudgetCol).value = "ANGGARAN (Rp)";
+      [combinedCountCol, combinedBudgetCol].forEach((c) => {
+        bidangSheet.getCell(7, c).fill = fill(COLORS.navy);
+      });
+      bidangSheet.getRow(5).height = 28;
+      bidangSheet.getRow(6).height = 25;
+      bidangSheet.getRow(7).height = 36;
+      const matrixFirstRow = 8;
+      const countFormat = "#,##0";
+      const budgetFormat = '"Rp" #,##0;[Red]("Rp" #,##0);"Rp" 0';
+      const periodValues = (items) =>
+        items.flatMap((item) =>
+          matrix.sources.flatMap((source) => [
+            item[source].count,
+            item[source].budget,
+          ]),
+        );
+      const sourceTotals = (items) =>
+        matrix.sources.map((source) =>
+          items.reduce(
+            (acc, item) => ({
+              count: acc.count + item[source].count,
+              budget: acc.budget + item[source].budget,
+            }),
+            { count: 0, budget: 0 },
+          ),
+        );
+      const combined = (totals) =>
+        totals.reduce(
+          (acc, item) => ({
+            count: acc.count + item.count,
+            budget: acc.budget + item.budget,
+          }),
+          { count: 0, budget: 0 },
+        );
+      const sumRefs = (cols, rowNumber) =>
+        cols.length
+          ? cols.map((c) => `${columnLetter(c)}${rowNumber}`).join("+")
+          : "0";
+      const applyMatrixFormats = (row) => {
+        for (let c = 2; c <= matrixColumnCount; c++) {
+          const cell = row.getCell(c);
+          cell.numFmt = c % 2 === 0 ? countFormat : budgetFormat;
+          cell.alignment = { vertical: "middle", horizontal: "right" };
+        }
+      };
+      matrix.entries.forEach(([bidang, items], i) => {
+        const rowNumber = matrixFirstRow + i;
+        const row = bidangSheet.getRow(rowNumber);
+        const totals = sourceTotals(items);
+        const grand = combined(totals);
+        row.values = [bidang, ...periodValues(items)];
+        styleDataRow(row, matrixColumnCount, i);
+        row.height = 30;
+        totals.forEach((total, j) => {
+          const col = periodTotalStart + j * 2;
+          row.getCell(col).value = {
+            formula: sumRefs(
+              items.map((_, k) => 2 + k * stride + j * 2),
+              rowNumber,
+            ),
+            result: total.count,
+          };
+          row.getCell(col + 1).value = {
+            formula: sumRefs(
+              items.map((_, k) => 3 + k * stride + j * 2),
+              rowNumber,
+            ),
+            result: total.budget,
+          };
+        });
+        row.getCell(combinedCountCol).value = {
+          formula: sumRefs(
+            matrix.sources.map((_, j) => periodTotalStart + j * 2),
+            rowNumber,
+          ),
+          result: grand.count,
+        };
+        row.getCell(combinedBudgetCol).value = {
+          formula: sumRefs(
+            matrix.sources.map((_, j) => periodTotalStart + j * 2 + 1),
+            rowNumber,
+          ),
+          result: grand.budget,
+        };
+        for (let c = periodTotalStart; c <= matrixColumnCount; c++) {
+          const cell = row.getCell(c);
+          cell.fill = fill(
+            c >= combinedCountCol ? COLORS.greenLight : COLORS.blueLight,
+          );
+          cell.font = {
+            name: "Calibri",
+            size: 11,
+            bold: true,
+            color: { argb: c >= combinedCountCol ? COLORS.green : COLORS.blue },
+          };
+        }
+        applyMatrixFormats(row);
+      });
+      const matrixLastRow = matrixFirstRow + matrix.entries.length - 1;
+      const matrixTotalRow = bidangSheet.getRow(matrixLastRow + 1);
+      matrixTotalRow.getCell(1).value = "GRAND TOTAL";
+      const totals = sourceTotals(matrix.totals);
+      const grand = combined(totals);
+      const totalValues = [
+        ...periodValues(matrix.totals),
+        ...totals.flatMap((item) => [item.count, item.budget]),
+        grand.count,
+        grand.budget,
+      ];
+      totalValues.forEach((value, i) => {
+        const col = i + 2;
+        const letter = columnLetter(col);
+        matrixTotalRow.getCell(col).value = {
+          formula: matrix.entries.length
+            ? `SUM(${letter}${matrixFirstRow}:${letter}${matrixLastRow})`
+            : "0",
+          result: value,
+        };
+      });
+      styleTotal(matrixTotalRow, matrixColumnCount);
+      applyMatrixFormats(matrixTotalRow);
+      bidangSheet.pageSetup = {
+        paperSize: 9,
+        orientation: "landscape",
+        fitToPage: true,
+        fitToWidth: 1,
+        fitToHeight: 0,
+        printTitlesRow: "1:7",
+      };
+
+      // ==========================================================
       // GENERATE & DOWNLOAD EXCEL
       // ==========================================================
 
@@ -1824,10 +2129,10 @@ const ProgramData = ({ userRole }) => {
         .format(new Date())
         .replace(/\//g, "-");
 
-      saveAs(blob, `Laporan_RJPU_${date}.xlsx`);
+      saveAs(blob, `Laporan_RJPU_${periodFile}_${date}.xlsx`);
 
       showToast(
-        `Berhasil mengekspor ${filtered.length} program ke Excel`,
+        `Berhasil mengekspor ${filtered.length} program (${periodLabel}) ke Excel`,
         "success",
       );
     } catch (error) {
@@ -1935,107 +2240,182 @@ const ProgramData = ({ userRole }) => {
     [programs],
   );
 
-  const getFilteredPrograms = useCallback(() => {
-    let filtered = [...programs];
-    if (searchTerm) {
-      const term = searchTerm.toLowerCase();
-      filtered = filtered.filter(
-        (p) =>
-          p.programKerja?.toLowerCase().includes(term) ||
-          p.klusterProgram?.toLowerCase().includes(term) ||
-          String(p.tahun || "").includes(term) ||
-          String(p.unit || "")
-            .toLowerCase()
-            .includes(term) ||
-          String(p.no || "")
-            .toLowerCase()
-            .includes(term) ||
-          p.sumberAnggaran?.toLowerCase().includes(term) ||
-          p.bidang?.toLowerCase().includes(term) ||
-          p.kategori?.toLowerCase().includes(term) ||
-          p.aset?.toLowerCase().includes(term) ||
-          p.strategisRjpu?.toLowerCase().includes(term) ||
-          String(p.keterangan || "")
-            .toLowerCase()
-            .includes(term) ||
-          String(p.profilRisk || "")
-            .toLowerCase()
-            .includes(term) ||
-          String(p.aktivitasAo || "")
-            .toLowerCase()
-            .includes(term),
-      );
-    }
-    if (filterUnit !== "all")
-      filtered = filtered.filter((p) =>
-        filterUnit === "__empty__"
-          ? splitUnits(p.unit).length === 0
-          : splitUnits(p.unit).some(
-              (unit) => normalizeFilter(unit) === normalizeFilter(filterUnit),
-            ),
-      );
-    if (filterSumberAnggaran !== "all")
-      filtered = filtered.filter((p) =>
-        filterSumberAnggaran === "__empty__"
-          ? !normalizeFilter(p.sumberAnggaran)
-          : normalizeFilter(p.sumberAnggaran) ===
-            normalizeFilter(filterSumberAnggaran),
-      );
-    if (filterYear !== "all")
-      filtered = filtered.filter((p) => String(p.tahun) === filterYear);
-    if (filterCluster !== "all")
-      filtered = filtered.filter((p) => p.klusterProgram === filterCluster);
-    if (filterBidang !== "all")
-      filtered = filtered.filter((p) =>
-        filterBidang === "__empty__"
-          ? !String(p.bidang || "").trim()
-          : String(p.bidang || "").trim() === filterBidang,
-      );
-    if (filterKeterangan !== "all")
-      filtered = filtered.filter((p) =>
-        filterKeterangan === "__empty__"
-          ? !String(p.keterangan || "").trim()
-          : String(p.keterangan || "").trim() === filterKeterangan,
-      );
+  const getFilteredPrograms = useCallback(
+    ({ ignoreYear = false } = {}) => {
+      let filtered = [...programs];
+      if (searchTerm) {
+        const term = searchTerm.toLowerCase();
+        filtered = filtered.filter(
+          (p) =>
+            p.programKerja?.toLowerCase().includes(term) ||
+            p.klusterProgram?.toLowerCase().includes(term) ||
+            String(p.tahun || "").includes(term) ||
+            String(p.unit || "")
+              .toLowerCase()
+              .includes(term) ||
+            String(p.no || "")
+              .toLowerCase()
+              .includes(term) ||
+            p.sumberAnggaran?.toLowerCase().includes(term) ||
+            p.bidang?.toLowerCase().includes(term) ||
+            p.kategori?.toLowerCase().includes(term) ||
+            p.aset?.toLowerCase().includes(term) ||
+            p.strategisRjpu?.toLowerCase().includes(term) ||
+            String(p.keterangan || "")
+              .toLowerCase()
+              .includes(term) ||
+            String(p.profilRisk || "")
+              .toLowerCase()
+              .includes(term) ||
+            String(p.aktivitasAo || "")
+              .toLowerCase()
+              .includes(term),
+        );
+      }
+      if (filterUnit !== "all")
+        filtered = filtered.filter((p) =>
+          filterUnit === "__empty__"
+            ? splitUnits(p.unit).length === 0
+            : splitUnits(p.unit).some(
+                (unit) => normalizeFilter(unit) === normalizeFilter(filterUnit),
+              ),
+        );
+      if (filterSumberAnggaran !== "all")
+        filtered = filtered.filter((p) =>
+          filterSumberAnggaran === "__empty__"
+            ? !normalizeFilter(p.sumberAnggaran)
+            : normalizeFilter(p.sumberAnggaran) ===
+              normalizeFilter(filterSumberAnggaran),
+        );
+      if (!ignoreYear && filterYear !== "all")
+        filtered = filtered.filter((p) => String(p.tahun) === filterYear);
+      if (filterCluster !== "all")
+        filtered = filtered.filter((p) => p.klusterProgram === filterCluster);
+      if (filterBidang !== "all")
+        filtered = filtered.filter((p) =>
+          filterBidang === "__empty__"
+            ? !String(p.bidang || "").trim()
+            : String(p.bidang || "").trim() === filterBidang,
+        );
+      if (filterKeterangan !== "all")
+        filtered = filtered.filter((p) =>
+          filterKeterangan === "__empty__"
+            ? !String(p.keterangan || "").trim()
+            : String(p.keterangan || "").trim() === filterKeterangan,
+        );
 
-    if (sortConfig.key) {
-      filtered.sort((a, b) => {
-        let aVal = a[sortConfig.key];
-        let bVal = b[sortConfig.key];
+      if (sortConfig.key) {
+        filtered.sort((a, b) => {
+          let aVal = a[sortConfig.key];
+          let bVal = b[sortConfig.key];
 
-        if (sortConfig.key === "keterangan") {
-          aVal = summarizeKeterangan(aVal).toLowerCase();
-          bVal = summarizeKeterangan(bVal).toLowerCase();
-        } else if (sortConfig.key === "hargaTotal") {
-          aVal = parseFloat(aVal) || 0;
-          bVal = parseFloat(bVal) || 0;
-        } else if (sortConfig.key === "tahun") {
-          aVal = parseInt(aVal) || 0;
-          bVal = parseInt(bVal) || 0;
-        } else {
-          aVal = String(aVal || "").toLowerCase();
-          bVal = String(bVal || "").toLowerCase();
-        }
+          if (sortConfig.key === "keterangan") {
+            aVal = summarizeKeterangan(aVal).toLowerCase();
+            bVal = summarizeKeterangan(bVal).toLowerCase();
+          } else if (sortConfig.key === "hargaTotal") {
+            aVal = parseFloat(aVal) || 0;
+            bVal = parseFloat(bVal) || 0;
+          } else if (sortConfig.key === "tahun") {
+            aVal = parseInt(aVal) || 0;
+            bVal = parseInt(bVal) || 0;
+          } else {
+            aVal = String(aVal || "").toLowerCase();
+            bVal = String(bVal || "").toLowerCase();
+          }
 
-        if (aVal < bVal) return sortConfig.direction === "asc" ? -1 : 1;
-        if (aVal > bVal) return sortConfig.direction === "asc" ? 1 : -1;
-        return 0;
-      });
-    }
-    return filtered;
-  }, [
-    programs,
-    searchTerm,
-    filterYear,
-    filterUnit,
-    filterSumberAnggaran,
-    filterCluster,
-    filterBidang,
-    filterKeterangan,
-    sortConfig,
-  ]);
+          if (aVal < bVal) return sortConfig.direction === "asc" ? -1 : 1;
+          if (aVal > bVal) return sortConfig.direction === "asc" ? 1 : -1;
+          return 0;
+        });
+      }
+      return filtered;
+    },
+    [
+      programs,
+      searchTerm,
+      filterYear,
+      filterUnit,
+      filterSumberAnggaran,
+      filterCluster,
+      filterBidang,
+      filterKeterangan,
+      sortConfig,
+    ],
+  );
 
   const filteredPrograms = getFilteredPrograms();
+
+  // Filter ekspor menggantikan filter tahun tabel, tetapi mempertahankan
+  // pencarian, unit, AI/AO, kluster, bidang, status dan pengurutan aktif.
+  const exportCandidates = useMemo(
+    () => (showExportModal ? getFilteredPrograms({ ignoreYear: true }) : []),
+    [getFilteredPrograms, showExportModal],
+  );
+  const exportYearOptions = useMemo(
+    () =>
+      [
+        ...new Set(
+          exportCandidates
+            .map((p) => parseExportYear(p.tahun))
+            .filter((year) => year !== null),
+        ),
+      ].sort((a, b) => a - b),
+    [exportCandidates],
+  );
+  const validExportRange =
+    parseExportYear(exportStartYear) !== null &&
+    parseExportYear(exportEndYear) !== null &&
+    Number(exportStartYear) <= Number(exportEndYear) &&
+    exportYearOptions.includes(Number(exportStartYear)) &&
+    exportYearOptions.includes(Number(exportEndYear));
+  const exportPreviewRows = useMemo(
+    () =>
+      filterExportPeriod(
+        exportCandidates,
+        exportMode,
+        exportStartYear,
+        exportEndYear,
+      ),
+    [exportCandidates, exportMode, exportStartYear, exportEndYear],
+  );
+  const exportUnknownYearCount = exportCandidates.filter(
+    (p) => parseExportYear(p.tahun) === null,
+  ).length;
+  const openExportModal = () => {
+    if (loadingExport) return;
+    const candidates = getFilteredPrograms({ ignoreYear: true });
+    if (!candidates.length) {
+      showToast("Tidak ada data sesuai filter untuk diekspor", "error");
+      return;
+    }
+    const years = [
+      ...new Set(
+        candidates
+          .map((p) => parseExportYear(p.tahun))
+          .filter((y) => y !== null),
+      ),
+    ].sort((a, b) => a - b);
+    const currentYear = parseExportYear(filterYear);
+    const useCurrentYear = currentYear !== null && years.includes(currentYear);
+    setExportMode(years.length ? "range" : "all");
+    setExportStartYear(
+      years.length ? String(useCurrentYear ? currentYear : years[0]) : "",
+    );
+    setExportEndYear(
+      years.length
+        ? String(useCurrentYear ? currentYear : years[years.length - 1])
+        : "",
+    );
+    setShowExportModal(true);
+  };
+  useEffect(() => {
+    if (!showExportModal || loadingExport) return;
+    const onKeyDown = (e) => {
+      if (e.key === "Escape") setShowExportModal(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [showExportModal, loadingExport]);
   const totalPages = Math.ceil(filteredPrograms.length / itemsPerPage);
   const paginatedPrograms = filteredPrograms.slice(
     (currentPage - 1) * itemsPerPage,
@@ -2513,7 +2893,7 @@ const ProgramData = ({ userRole }) => {
                 <span className="hidden sm:inline">Reset</span>
               </button>
               <button
-                onClick={handleExport}
+                onClick={openExportModal}
                 disabled={loadingExport}
                 className="flex items-center gap-2 px-4 py-2.5 border border-emerald-500 text-emerald-600 rounded-2xl hover:bg-emerald-50 transition-all disabled:opacity-50"
               >
@@ -3174,6 +3554,164 @@ const ProgramData = ({ userRole }) => {
                     )}
                   </button>
                 </div>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Modal periode ekspor Excel */}
+      <AnimatePresence>
+        {showExportModal && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 p-4"
+          >
+            <motion.div
+              variants={modalVariants}
+              initial="hidden"
+              animate="visible"
+              exit="exit"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="export-period-title"
+              className="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-[22px] bg-white p-6 shadow-xl"
+            >
+              <div className="flex items-start justify-between gap-3 mb-5">
+                <div className="flex items-center gap-3">
+                  <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-emerald-100 text-emerald-700">
+                    <FiDownload size={22} />
+                  </div>
+                  <div>
+                    <h3
+                      id="export-period-title"
+                      className="text-xl font-bold text-slate-800"
+                    >
+                      Export Excel RJPU
+                    </h3>
+                    <p className="text-sm text-slate-500">
+                      Pilih periode tahun program
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  aria-label="Tutup"
+                  onClick={() => setShowExportModal(false)}
+                  className="rounded-lg p-2 text-slate-500 hover:bg-slate-100"
+                >
+                  <FiX size={20} />
+                </button>
+              </div>
+              <label className="block mb-4 text-sm font-semibold text-slate-700">
+                Cakupan periode
+                <select
+                  autoFocus
+                  value={exportMode}
+                  onChange={(e) => setExportMode(e.target.value)}
+                  className="mt-1 w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 focus:outline-none focus:ring-2 focus:ring-sky-400"
+                >
+                  <option value="range" disabled={!exportYearOptions.length}>
+                    Rentang tahun
+                  </option>
+                  <option value="all">
+                    Semua tahun (termasuk tahun kosong)
+                  </option>
+                </select>
+              </label>
+              {exportMode === "range" && (
+                <div className="grid grid-cols-2 gap-3">
+                  <label className="text-sm font-semibold text-slate-700">
+                    Tahun Awal
+                    <select
+                      value={exportStartYear}
+                      onChange={(e) => setExportStartYear(e.target.value)}
+                      className="mt-1 w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 focus:outline-none focus:ring-2 focus:ring-sky-400"
+                    >
+                      <option value="" disabled>
+                        Pilih tahun
+                      </option>
+                      {exportYearOptions.map((y) => (
+                        <option key={y} value={String(y)}>
+                          {y}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="text-sm font-semibold text-slate-700">
+                    Tahun Akhir
+                    <select
+                      value={exportEndYear}
+                      onChange={(e) => setExportEndYear(e.target.value)}
+                      className="mt-1 w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 focus:outline-none focus:ring-2 focus:ring-sky-400"
+                    >
+                      <option value="" disabled>
+                        Pilih tahun
+                      </option>
+                      {exportYearOptions.map((y) => (
+                        <option key={y} value={String(y)}>
+                          {y}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+              )}
+              {exportMode === "range" && !validExportRange && (
+                <p role="alert" className="mt-2 text-xs text-red-600">
+                  Pilih tahun yang tersedia. Tahun awal tidak boleh lebih besar
+                  dari tahun akhir.
+                </p>
+              )}
+              <div className="mt-4 rounded-2xl border border-slate-200 bg-slate-50 p-4">
+                <p className="text-xs font-semibold text-slate-500">
+                  PREVIEW EXPORT
+                </p>
+                <div className="mt-2 flex items-center justify-between gap-2">
+                  <span className="text-sm text-slate-600">Jumlah program</span>
+                  <strong className="text-lg text-slate-900">
+                    {exportPreviewRows.length.toLocaleString("id-ID")}
+                  </strong>
+                </div>
+                <p className="mt-2 text-xs text-slate-500">
+                  Filter pencarian, unit, AI/AO, bidang, kluster dan status
+                  tetap digunakan. Periode ini menggantikan filter tahun tabel
+                  tanpa mengubah tampilan tabel.
+                </p>
+                {exportMode === "range" && exportUnknownYearCount > 0 && (
+                  <p className="mt-2 text-xs text-amber-700">
+                    {exportUnknownYearCount} program tanpa tahun valid tidak
+                    disertakan dalam rentang tahun.
+                  </p>
+                )}
+                <p className="mt-2 text-xs text-slate-500">
+                  Data Program, Summary, Rekap Bidang, Rekap Tahunan dan matriks
+                  Bidang per tahun mengikuti periode yang sama. AI dan AO
+                  ditampilkan terpisah di sheet Bidang.
+                </p>
+              </div>
+              <div className="mt-5 flex flex-wrap justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowExportModal(false)}
+                  className="rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-semibold hover:bg-slate-50"
+                >
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  onClick={handleExport}
+                  disabled={
+                    loadingExport ||
+                    !exportPreviewRows.length ||
+                    (exportMode === "range" && !validExportRange)
+                  }
+                  className="flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <FiDownload size={16} /> Export Excel
+                </button>
               </div>
             </motion.div>
           </motion.div>
